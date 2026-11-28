@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Second-monitor notifications",
+    "description": "Always-on-top status dots in the bottom-right corner of the second monitor: which sessions are running, waiting for your answer, or just finished. Each session gets one dot, laid out from the corner leftwards.",
+    "detail": "README.md"
+  }
+}
