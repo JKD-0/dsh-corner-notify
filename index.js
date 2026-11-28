@@ -241,31 +241,37 @@ function ensureWindow() {
 }
 
 /**
- * One read of the live agents once the services are mounted: a restarted DSH
- * already has sessions running before this plugin loads, and the list endpoint
- * carries their titles. No retry loop — a title that misses here arrives with
- * the next `api-session/added` or `session/title`.
- * @param {object} agents - the live agent registry.
- * @param {object} controller - the session controller.
+ * Read one session's title straight from its projection unit. This works for a
+ * session that was already open before the plugin loaded, where the list
+ * endpoint may still be cold and never re-announces the row.
+ * @param {object} projections - the session projections service.
+ * @param {object} session - the live Session object.
+ * @returns the title, or an empty string when none is available yet.
  */
-async function seedRunningSessions(agents, controller) {
-  const titles = new Map()
+function titleOf(projections, session) {
   try {
-    const value = await controller.list({}, new AbortController().signal)
-    const items = Array.isArray(value) ? value : value?.items ?? []
-    for (const item of items) {
-      const title = item?.projections?.values?.title
-      if (typeof title === 'string' && title !== '') titles.set(String(item.sessionId), title)
-    }
+    const snapshot = projections?.snapshot?.(session, ['title'])
+    const title = snapshot?.values?.title
+    return typeof title === 'string' ? title : ''
   } catch {
-    // Titles are cosmetic; the dots work without them.
+    return ''
   }
+}
+
+/**
+ * One read of the live agents once the services are mounted: a restarted DSH
+ * already has sessions running before this plugin loads, so seed their dots
+ * with the title and directory they carry right now.
+ * @param {object} agents - the live agent registry.
+ * @param {object} projections - the session projections service.
+ */
+function seedRunningSessions(agents, projections) {
   for (const agent of agents.list()) {
     if (agent.status !== 'running') continue
     const session = agent.session
     if (session === undefined || session.header?.origin === 'subagent') continue
     const id = String(session.id)
-    const title = titles.get(id)
+    const title = titleOf(projections, session)
     const cwd = session.header?.cwd ?? ''
     const existing = sessions.get(id)
     if (existing === undefined) {
@@ -274,12 +280,12 @@ async function seedRunningSessions(agents, controller) {
         status: 'running',
         kind: null,
         since: Date.now(),
-        ...(title === undefined ? {} : { title }),
+        ...(title === '' ? {} : { title }),
       })
       continue
     }
     const patch = {
-      ...(title === undefined || title === existing.title ? {} : { title }),
+      ...(title === '' || title === existing.title ? {} : { title }),
       ...(cwd === '' || cwd === existing.cwd ? {} : { cwd }),
     }
     if (Object.keys(patch).length > 0) upsert(id, patch)
@@ -314,8 +320,8 @@ export function apply(ctx) {
   // turn is running has missed that turn's `api-session/added`, and a restarted
   // DSH may announce the running state before the session title exists. Both
   // services are awaited by Cordis, so one read after they mount is enough.
-  ctx.effect(() => ctx.inject(['agents', 'sessionController'], (sub) => {
-    void seedRunningSessions(sub.agents, sub.sessionController)
+  ctx.effect(() => ctx.inject(['agents', 'sessionProjections'], (sub) => {
+    seedRunningSessions(sub.agents, sub.sessionProjections)
   }), 'dsh-notify: seed running sessions')
 
   ctx.effect(() => {
