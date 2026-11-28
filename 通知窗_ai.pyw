@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import traceback
 import tkinter as tk
@@ -40,10 +41,7 @@ STATUS_TEXT = {
     "error": "出错了",
 }
 
-STATE_POLL_MS = 200        # 读 state.json 的间隔
-ANIM_MS = 80               # 重画间隔
-HEARTBEAT_STALE_MS = 20_000  # 插件这么久没写心跳就先藏起来
-HEARTBEAT_EXIT_MS = 60_000   # 这么久没心跳就当插件没了，窗口退出
+ANIM_MS = 80               # 橙色呼吸的帧间隔（只有等待中的点才需要）
 TOOLTIP_DELAY_MS = 350
 
 DEBUG = bool(os.environ.get("DSH_NOTIFY_DEBUG"))
@@ -60,7 +58,7 @@ def debug(*parts):
         pass
 
 PAD = 12                   # 窗口内边距（逻辑像素）
-DOT_D = 20                 # 点直径
+DOT_D = 16                 # 点直径
 DOT_GAP = 8                # 点间距
 MARGIN = 16                # 距屏幕工作区边缘
 
@@ -179,18 +177,34 @@ def activate_window(hwnd):
         pass
 
 
+def process_alive(pid):
+    """pid 对应的进程还在不在；0 表示没人管，当它活着。"""
+    if not pid or pid <= 0:
+        return True
+    kernel32 = ctypes.windll.kernel32
+    SYNCHRONIZE = 0x00100000
+    handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+    if not handle:
+        return False
+    try:
+        # WAIT_TIMEOUT（258）= 还活着；0 = 对象已 signaled，进程没了
+        return kernel32.WaitForSingleObject(handle, 0) == 258
+    finally:
+        kernel32.CloseHandle(handle)
+
 # ---------------------------------------------------------------- 窗口
 
 class NotifyWindow:
-    def __init__(self, state_file, state_dir):
+    def __init__(self, state_file, state_dir, parent_pid=0):
         self.state_file = Path(state_file)
         self.state_dir = Path(state_dir)
         self.ack_file = self.state_dir / "ack.json"
         self.pid_file = self.state_dir / "window.pid"
+        self.parent_pid = parent_pid
         self.dots = []
         self.acked = self.load_ack()
-        self.last_heartbeat = 0.0
         self.hidden = True
+        self.animating = False
         self.scale = 1.0
         self.tooltip = None
         self.tooltip_after = None
@@ -233,8 +247,11 @@ class NotifyWindow:
         self.menu.add_command(label="清空已完成的点", command=self.clear_finished)
         self.menu.add_command(label="退出通知窗", command=self.quit)
 
-        self.root.after(50, self.tick)
+        self.root.bind("<<StateChanged>>", self.on_state_changed)
+        self.root.bind("<<ParentGone>>", self.on_parent_gone)
         self.record_pid()
+        self.reload()
+        self.start_watchers()
 
     # ------------------------------------------------------------ 缩放
 
@@ -305,41 +322,96 @@ class NotifyWindow:
             kept.append(item)
         return kept
 
-    # ------------------------------------------------------------ 循环
+    # ------------------------------------------------------------ 事件
 
-    def tick(self):
-        try:
-            self.poll()
-            self.draw()
-        except Exception:
-            self.on_callback_error(*sys.exc_info())
-        self.root.after(STATE_POLL_MS if self.hidden else ANIM_MS, self.tick)
-
-    def poll(self):
+    def reload(self):
+        """按 state.json 刷新点集；只在文件真的变了时被调用。"""
         state = self.read_state()
         if state is None:
-            # 读不到是正常的中间态（插件正在写）；心跳停久了就隐藏，再久就退出。
-            if self.last_heartbeat:
-                silence = time.time() * 1000 - self.last_heartbeat
-                if silence > HEARTBEAT_EXIT_MS:
-                    self.quit()
-                    return
-                if silence > HEARTBEAT_STALE_MS:
-                    self.set_visible(False)
-            return
-        heartbeat = state.get("heartbeat") or 0
-        if heartbeat:
-            self.last_heartbeat = float(heartbeat)
-        if self.last_heartbeat and time.time() * 1000 - self.last_heartbeat > HEARTBEAT_EXIT_MS:
-            # 插件已经不在（DSH 关了或插件被卸了），别留一个幽灵窗口。
-            self.quit()
             return
         sessions = self.sessions_from_state(state)
-        if sessions != self.dots:
-            self.dots = sessions
-            self.dirty = True
-        alive = time.time() * 1000 - float(heartbeat) < HEARTBEAT_STALE_MS
-        self.set_visible(alive and bool(self.dots))
+        if sessions == self.dots:
+            return
+        self.dots = sessions
+        self.dirty = True
+        self.set_visible(bool(self.dots))
+        self.draw()
+        self.schedule_animation()
+
+    def schedule_animation(self):
+        """只有「等你回答」的橙点需要持续重画，其他状态静止不动。"""
+        if self.animating or self.hidden:
+            return
+        if not any(dot.get("status") == "waiting" for dot in self.dots):
+            return
+        self.animating = True
+        self.root.after(ANIM_MS, self.animate)
+
+    def animate(self):
+        self.animating = False
+        if self.hidden:
+            return
+        self.draw()
+        self.schedule_animation()
+
+    def on_state_changed(self, event=None):
+        try:
+            self.reload()
+        except Exception:
+            self.on_callback_error(*sys.exc_info())
+
+    def on_parent_gone(self, event=None):
+        self.quit()
+
+    def start_watchers(self):
+        threading.Thread(target=self.watch_state_file, daemon=True).start()
+        if self.parent_pid:
+            threading.Thread(target=self.watch_parent, daemon=True).start()
+
+    def watch_state_file(self):
+        """阻塞等目录里的写入，没有轮询；state.json 一变就让主线程刷新。"""
+        kernel32 = ctypes.windll.kernel32
+        FILE_NOTIFY_CHANGE_LAST_WRITE = 0x10
+        try:
+            handle = kernel32.FindFirstChangeNotificationW(
+                str(self.state_dir), False, FILE_NOTIFY_CHANGE_LAST_WRITE
+            )
+        except Exception:
+            return
+        invalid = ctypes.c_void_p(-1).value
+        if not handle or handle == invalid:
+            return
+        try:
+            while True:
+                if kernel32.WaitForSingleObject(handle, 0xFFFFFFFF) != 0:
+                    return
+                kernel32.FindNextChangeNotification(handle)
+                try:
+                    self.root.event_generate("<<StateChanged>>", when="tail")
+                except Exception:
+                    return
+        finally:
+            kernel32.FindCloseChangeNotification(handle)
+
+    def watch_parent(self):
+        """父进程一退出就让主线程收摊，同样不轮询。"""
+        kernel32 = ctypes.windll.kernel32
+        SYNCHRONIZE = 0x00100000
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, self.parent_pid)
+        if not handle:
+            self.notify_parent_gone()
+            return
+        try:
+            kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        finally:
+            kernel32.CloseHandle(handle)
+        self.notify_parent_gone()
+
+    def notify_parent_gone(self):
+        try:
+            self.root.event_generate("<<ParentGone>>", when="tail")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 几何
 
@@ -442,7 +514,8 @@ class NotifyWindow:
         for index in range(len(self.dots)):
             center_x = pad + size // 2 + index * (size + gap)
             center_y = pad + size // 2
-            if (x - center_x) ** 2 + (y - center_y) ** 2 <= (size / 2.0 + 2) ** 2:
+            # 热区比点本身大一圈，小点也好点中
+            if (x - center_x) ** 2 + (y - center_y) ** 2 <= (size / 2.0 + 5) ** 2:
                 return index
         return None
 
@@ -621,13 +694,21 @@ def main():
     if not acquire_single_instance():
         return 0
 
-    if len(sys.argv) > 1:
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("--"):
         state_file = sys.argv[1]
     else:
         home = os.environ.get("DSH_HOME") or str(Path.home() / ".dsh")
         state_file = str(Path(home) / "notify_ai" / "state.json")
 
-    window = NotifyWindow(state_file, str(Path(state_file).parent))
+    parent_pid = 0
+    for argument in sys.argv[1:]:
+        if argument.startswith("--parent-pid="):
+            try:
+                parent_pid = int(argument.split("=", 1)[1])
+            except ValueError:
+                parent_pid = 0
+
+    window = NotifyWindow(state_file, str(Path(state_file).parent), parent_pid)
     window.root.mainloop()
     return 0
 

@@ -35,10 +35,6 @@ const WINDOW_SCRIPT = join(HERE, '通知窗_ai.pyw')
 
 /** A finished dot stays until the user acked it or this much time passed. */
 const DONE_TTL_MS = 30 * 60 * 1000
-/** Heartbeat: the window hides itself when this stops arriving. */
-const HEARTBEAT_MS = 5_000
-/** How often to check that the corner window is still alive. */
-const WINDOW_WATCH_MS = 4_000
 /** Coalesce bursts of status events into one write. */
 const PUBLISH_DEBOUNCE_MS = 60
 
@@ -60,24 +56,24 @@ const sessions = new Map()
 let nextOrder = 0
 let publishTimer
 
-/** The session the page last reported as open, and when. */
-let activeSession = { id: '', at: 0 }
+/** The session the page last reported as open, and whether its window was visible. */
+let activeSession = { id: '', visible: false }
 
-/** How long a reported open session still counts as "the user is looking at it". */
-const LOOKING_AT_MS = 30_000
-
-/** Whether the page is currently showing this session. */
+/** Whether the page is currently showing this session with its window visible. */
 function isLookingAt(id) {
-  return activeSession.id === id && Date.now() - activeSession.at < LOOKING_AT_MS
+  return activeSession.id === id && activeSession.visible
 }
 
 /**
- * Record the open session and drop its finished dot: opening the conversation
- * is the acknowledgement, so no corner click is needed.
+ * Record what the page reports. Opening a conversation is the acknowledgement
+ * of its finished dot, so that dot disappears without a corner click; hiding
+ * the window reports `visible: false` so its own completions still notify.
  * @param {string} id - session id the page reports.
+ * @param {boolean} visible - whether the page is visible right now.
  */
-function markActive(id) {
-  activeSession = { id, at: Date.now() }
+function markActive(id, visible) {
+  activeSession = { id, visible }
+  if (!visible) return
   const dot = sessions.get(id)
   if (dot !== undefined && dot.status === 'done') {
     sessions.delete(id)
@@ -96,7 +92,6 @@ function publishNow() {
     version: 2,
     plugin: 'dsh-notify-ai',
     updatedAt: now,
-    heartbeat: now,
     sessions: list.map(dot => ({
       id: dot.id,
       title: dot.title,
@@ -110,8 +105,11 @@ function publishNow() {
     mkdirSync(STATE_DIR, { recursive: true })
     writeFileSync(STATE_FILE, JSON.stringify(payload))
   } catch {
-    // A failed write must never disturb a session; the next heartbeat retries.
+    // A failed write must never disturb a session; the next change retries.
   }
+  // The window rewrites its pid file and leaves when its parent dies; a closed
+  // window comes back with the next state change instead of on a timer.
+  ensureWindow()
 }
 
 /** Schedule one coalesced publish. */
@@ -203,11 +201,19 @@ function startWindow() {
   const python = findPython()
   if (python === null) return
   try {
-    const child = spawn(python, [WINDOW_SCRIPT, STATE_FILE], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    })
+    const child = spawn(
+      python,
+      // The window watches this pid: quitting DSH takes the window with it
+      // instead of leaving an orphan looking at a frozen state file. The Host
+      // runs as a child of the Electron main process, so its parent is the
+      // process the user actually closes.
+      [WINDOW_SCRIPT, STATE_FILE, `--parent-pid=${process.ppid || process.pid}`],
+      {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    )
     child.on('error', () => {})
     child.unref()
   } catch {
@@ -235,6 +241,70 @@ function ensureWindow() {
 }
 
 /**
+ * One read of the live agents once the services are mounted: a restarted DSH
+ * already has sessions running before this plugin loads, and the list endpoint
+ * carries their titles. No retry loop — a title that misses here arrives with
+ * the next `api-session/added` or `session/title`.
+ * @param {object} agents - the live agent registry.
+ * @param {object} controller - the session controller.
+ */
+async function seedRunningSessions(agents, controller) {
+  const titles = new Map()
+  try {
+    const value = await controller.list({}, new AbortController().signal)
+    const items = Array.isArray(value) ? value : value?.items ?? []
+    for (const item of items) {
+      const title = item?.projections?.values?.title
+      if (typeof title === 'string' && title !== '') titles.set(String(item.sessionId), title)
+    }
+  } catch {
+    // Titles are cosmetic; the dots work without them.
+  }
+  for (const agent of agents.list()) {
+    if (agent.status !== 'running') continue
+    const session = agent.session
+    if (session === undefined || session.header?.origin === 'subagent') continue
+    const id = String(session.id)
+    const title = titles.get(id)
+    const cwd = session.header?.cwd ?? ''
+    const existing = sessions.get(id)
+    if (existing === undefined) {
+      upsert(id, {
+        cwd,
+        status: 'running',
+        kind: null,
+        since: Date.now(),
+        ...(title === undefined ? {} : { title }),
+      })
+      continue
+    }
+    const patch = {
+      ...(title === undefined || title === existing.title ? {} : { title }),
+      ...(cwd === '' || cwd === existing.cwd ? {} : { cwd }),
+    }
+    if (Object.keys(patch).length > 0) upsert(id, patch)
+  }
+}
+
+/**
+ * Write an empty state so a disabled plugin leaves no stale dots on screen.
+ * The window stays alive and hides; DSH quitting is what ends the process.
+ */
+function publishEmpty() {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true })
+    writeFileSync(STATE_FILE, JSON.stringify({
+      version: 2,
+      plugin: 'dsh-notify-ai',
+      updatedAt: Date.now(),
+      sessions: [],
+    }))
+  } catch {
+    // Nothing left to do while unloading.
+  }
+}
+
+/**
  * Host plugin body: fold session events into the state file and make sure the
  * corner window exists.
  * @param ctx - Host context.
@@ -242,92 +312,19 @@ function ensureWindow() {
 export function apply(ctx) {
   // Seed from the sessions that are already working: a plugin installed while a
   // turn is running has missed that turn's `api-session/added`, and a restarted
-  // DSH may announce the running state before the session title exists.
-  ctx.effect(() => {
-    const agents = ctx.get('agents')
-    if (agents === undefined) return () => {}
-    let attempts = 0
-    let stopped = false
-
-    const run = async () => {
-      if (stopped) return
-      attempts += 1
-      // Titles are projection values; the list endpoint computes them for every
-      // session, including the ones that were already open.
-      const titles = new Map()
-      const controller = ctx.get('sessionController')
-      try {
-        const value = await controller?.list?.({}, new AbortController().signal)
-        const items = Array.isArray(value) ? value : value?.items ?? []
-        for (const item of items) {
-          const title = item?.projections?.values?.title
-          if (typeof title === 'string' && title !== '') titles.set(String(item.sessionId), title)
-        }
-      } catch {
-        // Titles are cosmetic; the dots work without them.
-      }
-      for (const agent of agents.list()) {
-        if (agent.status !== 'running') continue
-        const session = agent.session
-        if (session === undefined) continue
-        if (session.header?.origin === 'subagent') continue
-        const id = String(session.id)
-        const title = titles.get(id)
-        const cwd = session.header?.cwd ?? ''
-        const existing = sessions.get(id)
-        if (existing === undefined) {
-          upsert(id, {
-            cwd,
-            status: 'running',
-            kind: null,
-            since: Date.now(),
-            ...(title === undefined ? {} : { title }),
-          })
-        } else {
-          const patch = {
-            ...(title === undefined || existing.title === title ? {} : { title }),
-            ...(cwd === '' || existing.cwd === cwd ? {} : { cwd }),
-          }
-          if (Object.keys(patch).length > 0) upsert(id, patch)
-        }
-      }
-      const incomplete = [...sessions.values()].some(dot => dot.title === '' || dot.cwd === '')
-      if (!incomplete || attempts >= 10) {
-        stopped = true
-        clearInterval(timer)
-      }
-    }
-
-    let timer
-    const kick = setTimeout(() => {
-      run()
-      timer = setInterval(run, 2_000)
-      timer.unref?.()
-    }, 600)
-    return () => {
-      stopped = true
-      clearTimeout(kick)
-      if (timer !== undefined) clearInterval(timer)
-    }
-  }, 'dsh-notify: seed running sessions')
+  // DSH may announce the running state before the session title exists. Both
+  // services are awaited by Cordis, so one read after they mount is enough.
+  ctx.effect(() => ctx.inject(['agents', 'sessionController'], (sub) => {
+    void seedRunningSessions(sub.agents, sub.sessionController)
+  }), 'dsh-notify: seed running sessions')
 
   ctx.effect(() => {
-    // Give the own window a moment to settle before covering part of the monitor.
-    const kick = setTimeout(ensureWindow, 1_200)
-    const watch = setInterval(ensureWindow, WINDOW_WATCH_MS)
-    watch.unref?.()
-    return () => {
-      clearTimeout(kick)
-      clearInterval(watch)
-    }
+    // First write happens after the desktop window has had a moment to appear.
+    const kick = setTimeout(publishNow, 1_200)
+    return () => clearTimeout(kick)
   }, 'dsh-notify: corner window')
 
-  ctx.effect(() => {
-    publishNow()
-    const beat = setInterval(publishNow, HEARTBEAT_MS)
-    beat.unref?.()
-    return () => clearInterval(beat)
-  }, 'dsh-notify: heartbeat')
+  ctx.effect(() => () => publishEmpty(), 'dsh-notify: clear on unload')
 
   ctx.effect(() => ctx.on('session/event', (session, event) => {
     // Titles are generated a message or two in; adopt the latest one cheaply.
@@ -424,7 +421,7 @@ export function apply(ctx) {
         res.end()
         return
       }
-      markActive(session)
+      markActive(session, url.searchParams.get('visible') !== '0')
       res.statusCode = 204
       res.end()
     },
